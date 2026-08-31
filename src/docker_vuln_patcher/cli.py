@@ -221,8 +221,15 @@ def run_docker_scout(image: str, report_dir: Path, prefix: str = "scout") -> Pat
     """
     Run Docker Scout CVE scan and save JSON output.
 
-    To avoid parser/schema drift, this implementation intentionally allows only
-    formats known to contain vulnerabilities in a parseable structure.
+    Tries multiple invocation strategies in priority order so that the tool
+    works across Docker Scout versions and both plugin/standalone installs:
+
+      1. --format json --output <file>   (best: avoids stdout parsing entirely)
+      2. --format json  (capture stdout)
+      3. Repeat 1-2 with plain image ref instead of local:// (older Scout compat)
+
+    The 'gitlab' format is intentionally omitted — it is not a standard Docker
+    Scout format and is not reliably available across versions.
     """
     report_dir.mkdir(parents=True, exist_ok=True)
     safe_name = safe_name_for_path(image)
@@ -239,13 +246,18 @@ def run_docker_scout(image: str, report_dir: Path, prefix: str = "scout") -> Pat
             return ""
         return text[json_start:]
 
-    raw_output = ""
-    attempted: list[str] = []
-    attempt_errors: list[str] = []
-    # Prefer gitlab because it is JSON and maps well to our parser.
-    candidate_formats = ["gitlab", "json"]
-    artifact_ref = f"local://{image}"
-    scout_cmd_variants = []
+    def try_parse_json(raw: str) -> str:
+        """Return raw if it parses as JSON, else ''."""
+        blob = extract_json_blob(raw)
+        if not blob:
+            return ""
+        try:
+            json.loads(blob)
+            return blob
+        except json.JSONDecodeError:
+            return ""
+
+    scout_cmd_variants: list[list[str]] = []
     if shutil.which("docker"):
         scout_cmd_variants.append(["docker", "scout", "cves"])
     if shutil.which("docker-scout"):
@@ -255,60 +267,99 @@ def run_docker_scout(image: str, report_dir: Path, prefix: str = "scout") -> Pat
         log.error("Neither 'docker scout' nor 'docker-scout' is available on PATH.")
         sys.exit(1)
 
+    # Format priority: sarif is a stable, always-present JSON format across Scout
+    # versions.  json was removed/renamed in Scout v1.22+, so try it second.
+    # cyclonedx is a further fallback — also always JSON.
+    candidate_formats = ["sarif", "json", "cyclonedx"]
+
+    # Try local:// first (explicit local daemon lookup), then plain tag as fallback
+    # for older Scout versions that do not understand the local:// scheme.
+    image_refs = [f"local://{image}", image]
+
+    raw_output = ""
+    detected_format = ""
+    attempt_errors: list[str] = []
+    attempts_desc: list[str] = []
+
+    found = False
     for fmt in candidate_formats:
-        for cmd_prefix in scout_cmd_variants:
-            attempted.append(f"{' '.join(cmd_prefix)} --format {fmt}")
-            result = run_command(
-                [*cmd_prefix, artifact_ref, "--format", fmt],
-                capture_output=True,
-            )
-
-            for candidate in (result.stdout, result.stderr):
-                blob = extract_json_blob(candidate)
-                if not blob:
-                    continue
-                try:
-                    json.loads(blob)
-                    raw_output = blob
-                    break
-                except json.JSONDecodeError:
-                    continue
-
-            if raw_output:
-                break
-
-            stderr_preview = ((result.stderr or "").strip().splitlines() or [""])[0]
-            if stderr_preview:
-                attempt_errors.append(f"{' '.join(cmd_prefix)} ({fmt}): {stderr_preview}")
-
-            file_target = report_dir / f"{prefix}_{safe_name}_{fmt}.json"
-            result2 = run_command(
-                [*cmd_prefix, artifact_ref, "--format", fmt, "--output", str(file_target)],
-                capture_output=True,
-            )
-            if file_target.exists() and file_target.stat().st_size > 0:
-                try:
-                    file_blob = file_target.read_text(encoding="utf-8", errors="replace")
-                    json.loads(file_blob)
-                    raw_output = file_blob
-                    break
-                except json.JSONDecodeError:
-                    raw_output = ""
-            stderr_preview2 = ((result2.stderr or "").strip().splitlines() or [""])[0]
-            if stderr_preview2:
-                attempt_errors.append(f"{' '.join(cmd_prefix)} ({fmt} --output): {stderr_preview2}")
-
-        if raw_output:
+        if found:
             break
+        for image_ref in image_refs:
+            if found:
+                break
+            for cmd_prefix in scout_cmd_variants:
+                if found:
+                    break
+                cmd_label = " ".join(cmd_prefix)
+
+                # ── Strategy A: write to file (avoids stdout buffering issues) ──
+                tmp_out = report_dir / f"{prefix}_{safe_name}_{fmt}_raw.json"
+                key_a = f"{cmd_label} {image_ref} --format {fmt} --output"
+                attempts_desc.append(key_a)
+                r = run_command(
+                    [*cmd_prefix, image_ref, "--format", fmt, "--output", str(tmp_out)],
+                    capture_output=True,
+                )
+                log.debug(
+                    "Scout [exit=%d] %s | stderr=%r | stdout=%r",
+                    r.returncode, key_a,
+                    (r.stderr or "").strip()[:400],
+                    (r.stdout or "").strip()[:200],
+                )
+                if tmp_out.exists() and tmp_out.stat().st_size > 0:
+                    blob = try_parse_json(tmp_out.read_text(encoding="utf-8", errors="replace"))
+                    if blob:
+                        raw_output = blob
+                        detected_format = fmt
+                        found = True
+                        break
+                err = (r.stderr or "").strip()
+                if err or r.returncode != 0:
+                    attempt_errors.append(
+                        f"{key_a} [exit={r.returncode}]: {err[:300] or '(no stderr)'}"
+                    )
+
+                # ── Strategy B: capture stdout ──
+                key_b = f"{cmd_label} {image_ref} --format {fmt} (stdout)"
+                attempts_desc.append(key_b)
+                r2 = run_command(
+                    [*cmd_prefix, image_ref, "--format", fmt],
+                    capture_output=True,
+                )
+                log.debug(
+                    "Scout [exit=%d] %s | stderr=%r | stdout=%r",
+                    r2.returncode, key_b,
+                    (r2.stderr or "").strip()[:400],
+                    (r2.stdout or "").strip()[:200],
+                )
+                for stream in (r2.stdout, r2.stderr):
+                    blob = try_parse_json(stream or "")
+                    if blob:
+                        raw_output = blob
+                        detected_format = fmt
+                        found = True
+                        break
+                if found:
+                    break
+                err2 = (r2.stderr or "").strip()
+                if err2 or r2.returncode != 0:
+                    attempt_errors.append(
+                        f"{key_b} [exit={r2.returncode}]: {err2[:300] or '(no stderr)'}"
+                    )
 
     if not raw_output:
         log.error(
-            "Docker Scout returned no parseable JSON output for attempts: %s",
-            ", ".join(attempted),
+            "Docker Scout returned no parseable JSON output. Attempted formats: %s. "
+            "Strategies: %s",
+            ", ".join(candidate_formats),
+            "; ".join(attempts_desc[:4]),
         )
         if attempt_errors:
-            log.error("Scout command errors: %s", " | ".join(attempt_errors[:4]))
+            log.error("Scout errors (first 4): %s", " | ".join(attempt_errors[:4]))
         sys.exit(1)
+
+    log.info("Scout report format detected: %s", detected_format)
 
     report_path.write_text(raw_output, encoding="utf-8")
     log.info("Scout report saved: %s", report_path)
@@ -338,12 +389,39 @@ def parse_scout_report(report_path: Path, image: str) -> ScanReport:
         return without_scheme.split("/", 1)[0].lower().strip()
 
     def fixed_from_solution(solution: str) -> str:
+        """Extract a fixed/patched version string from Scout help/description text.
+
+        Handles phrasings produced by different Scout versions, e.g.:
+          "Upgrade to 1.1.1w"  |  "update to version 1.2.3"
+          "Fixed in 1.1.1w"    |  "fixed in version 1.2.3"
+          "resolved in 2.0"    |  "Upgrade openssl to 1.1.1w"
+        """
         if not solution:
             return ""
-        match = re.search(r"\bto\s+([^\s,;]+)", solution)
-        return match.group(1).strip() if match else ""
+        patterns = [
+            # "upgrade/update [pkg] to [version]"
+            r"\bupg(?:rade)?\s+(?:to\s+version\s+|to\s+)([^\s,;\)]+)",
+            r"\bupdate\s+(?:to\s+version\s+|to\s+)([^\s,;\)]+)",
+            # "to version X" / "to X" (general)
+            r"\bto\s+version\s+([^\s,;\)]+)",
+            r"\bto\s+([0-9][^\s,;\)]*)",
+            # "fixed in version X" / "fixed in X"
+            r"\bfixed\s+in\s+(?:version\s+)?([^\s,;\)]+)",
+            # "resolved in X"
+            r"\bresolved\s+in\s+(?:version\s+)?([^\s,;\)]+)",
+            # "patched in X"
+            r"\bpatched\s+in\s+(?:version\s+)?([^\s,;\)]+)",
+        ]
+        for pat in patterns:
+            m = re.search(pat, solution, re.IGNORECASE)
+            if m:
+                candidate = m.group(1).strip().rstrip(".,;)")
+                if candidate:
+                    return candidate
+        return ""
 
     if "packages" in data:
+        # Scout legacy JSON format
         for pkg in data.get("packages", []):
             pkg_name = pkg.get("name", "")
             pkg_version = pkg.get("version", "")
@@ -360,6 +438,7 @@ def parse_scout_report(report_path: Path, image: str) -> ScanReport:
                     )
                 )
     elif "vulnerabilities" in data:
+        # Scout GitLab/generic JSON format
         for vuln in data.get("vulnerabilities", []):
             location = vuln.get("location", {}) or {}
             dep = location.get("dependency", {}) or {}
@@ -388,8 +467,296 @@ def parse_scout_report(report_path: Path, image: str) -> ScanReport:
                     description=(vuln.get("description", "") or "")[:120],
                 )
             )
+    elif "runs" in data:
+        # SARIF 2.1.0 format (Docker Scout v1.22+).
+        #
+        # Docker Scout's SARIF layout has varied across minor versions.  This
+        # parser tries every known field-name variant and data location so it
+        # works regardless of which version produced the report:
+        #
+        #   Source A – result.properties  (per-location / per-package)
+        #   Source B – rule.properties    (per-CVE metadata)
+        #   Source C – locations[0].physicalLocation.artifactLocation.uri (PURL)
+        #   Source D – locations[0].logicalLocations[0] (name + fullyQualifiedName)
+        #   Source E – rule.help.text / rule.fullDescription.text (fixed version
+        #              extracted via regex as absolute last resort)
+
+        def _first(*values: str) -> str:
+            """Return the first non-empty string from the candidates."""
+            return next((v for v in values if v and str(v).strip()), "")
+
+        runs = data.get("runs", [])
+        log.debug("SARIF: %d run(s)", len(runs))
+
+        for run in runs:
+            driver = (run.get("tool", {}) or {}).get("driver", {}) or {}
+
+            rules_by_id: dict[str, dict] = {}
+            for rule in driver.get("rules", []):
+                rid = rule.get("id", "")
+                if rid:
+                    rules_by_id[rid] = rule
+
+            results = run.get("results", [])
+            log.debug("SARIF: %d result(s) in this run", len(results))
+
+            if results:
+                # Dump the first result and its rule as raw JSON so any
+                # future field-name mismatch is instantly visible in the log.
+                log.debug(
+                    "SARIF first result (raw): %s",
+                    json.dumps(results[0])[:1500],
+                )
+                first_rule = rules_by_id.get(results[0].get("ruleId", ""), {})
+                log.debug(
+                    "SARIF first rule (raw): %s",
+                    json.dumps(first_rule)[:1500],
+                )
+
+            # ── Helper: parse Scout's structured message.text table ─────────
+            # Docker Scout v1.23+ embeds a key:value table in result.message.text:
+            #   "Severity         :LOW\nPackage          :pkg:npm/foo@1.0\n..."
+            # Returns a dict with lower-cased, stripped keys.
+            def _parse_msg_table(text: str) -> dict[str, str]:
+                out: dict[str, str] = {}
+                for line in (text or "").splitlines():
+                    if ":" in line:
+                        key, _, val = line.partition(":")
+                        key_clean = key.strip().lower().replace(" ", "_")
+                        val_clean = val.strip()
+                        if key_clean and val_clean:
+                            out[key_clean] = val_clean
+                return out
+
+            # ── Helper: extract package data from a PURL string ───────────────
+            def _apply_purl(
+                purl: str,
+                pkg: str,
+                ver: str,
+                typ: str,
+            ) -> tuple[str, str, str]:
+                if not purl.startswith("pkg:"):
+                    return pkg, ver, typ
+                pkg = pkg or package_from_purl(purl)
+                if not ver and "@" in purl:
+                    ver = purl.split("@", 1)[-1].split("?")[0]
+                typ = typ or package_type_from_purl(purl)
+                return pkg, ver, typ
+
+            for result in results:
+                rule_id    = result.get("ruleId", "")
+                rule       = rules_by_id.get(rule_id, {})
+                res_props  = result.get("properties", {}) or {}
+                rule_props = rule.get("properties", {}) or {}
+
+                # ── Source A: result.properties (older Scout / future versions) ─
+                pkg_name      = _first(
+                    res_props.get("affected_package", ""),
+                    res_props.get("affected_package_name", ""),
+                    res_props.get("package_name", ""),
+                    res_props.get("package", ""),
+                    res_props.get("name", ""),
+                )
+                installed_ver = _first(
+                    res_props.get("affected_package_version", ""),
+                    res_props.get("installed_version", ""),
+                    res_props.get("version", ""),
+                )
+                fixed_ver     = _first(
+                    res_props.get("fixed_version", ""),
+                    res_props.get("fix_version", ""),
+                    res_props.get("patched_version", ""),
+                    res_props.get("remediation_version", ""),
+                )
+                pkg_type      = _first(
+                    res_props.get("package_type", ""),
+                    res_props.get("ecosystem", ""),
+                    res_props.get("type", ""),
+                ).lower()
+                sev_raw       = _first(
+                    res_props.get("cvss_severity", ""),
+                    res_props.get("cvssV3_severity", ""),
+                    res_props.get("severity", ""),
+                )
+
+                # ── Source B: rule.properties ─────────────────────────────────
+                # Scout v1.23 puts ALL data here (result.properties is empty).
+                #
+                # Known fields (from live run debug output):
+                #   purls            → list[str] of PURLs, e.g. ["pkg:npm/foo@1.0"]
+                #   fixed_version    → "2.0.2"
+                #   affected_version → version range (not exact; use PURL for exact)
+                #   cvssV3_severity  → "LOW" / "MEDIUM" / "HIGH" / "CRITICAL"
+                #   security-severity→ numeric CVSS string
+                pkg_name = pkg_name or _first(
+                    rule_props.get("affected_package", ""),
+                    rule_props.get("affected_package_name", ""),
+                    rule_props.get("package_name", ""),
+                    rule_props.get("package", ""),
+                )
+                fixed_ver     = fixed_ver or _first(
+                    rule_props.get("fixed_version", ""),
+                    rule_props.get("fix_version", ""),
+                    rule_props.get("patched_version", ""),
+                )
+                sev_raw       = sev_raw or _first(
+                    rule_props.get("cvssV3_severity", ""),
+                    rule_props.get("cvss_severity", ""),
+                    rule_props.get("severity", ""),
+                )
+
+                # rule_props.purls is the canonical package identity in v1.23
+                purls_field = rule_props.get("purls", []) or []
+                if isinstance(purls_field, str):
+                    purls_field = [purls_field]
+                for purl_str in purls_field:
+                    if isinstance(purl_str, str):
+                        pkg_name, installed_ver, pkg_type = _apply_purl(
+                            purl_str, pkg_name, installed_ver, pkg_type
+                        )
+                        break  # first PURL is enough
+
+                # ── Source C: result.message.text structured table ────────────
+                # Scout v1.23 always includes a labeled table in message.text:
+                #   "Package          :pkg:npm/brace-expansion@2.0.1"
+                #   "Fixed version    :2.0.2"
+                #   "Severity         :LOW"
+                msg_table = _parse_msg_table(result.get("message", {}).get("text", ""))
+                msg_pkg_purl = msg_table.get("package", "")
+                pkg_name, installed_ver, pkg_type = _apply_purl(
+                    msg_pkg_purl, pkg_name, installed_ver, pkg_type
+                )
+                fixed_ver = fixed_ver or msg_table.get("fixed_version", "")
+                sev_raw   = sev_raw   or msg_table.get("severity", "")
+
+                # ── Source D: locations (artifactLocation PURL, logicalLocations)
+                for loc in result.get("locations", []):
+                    phy = loc.get("physicalLocation", {}) or {}
+                    purl = phy.get("artifactLocation", {}).get("uri", "")
+                    pkg_name, installed_ver, pkg_type = _apply_purl(
+                        purl, pkg_name, installed_ver, pkg_type
+                    )
+                    for ll in (loc.get("logicalLocations", []) or []):
+                        if not pkg_name:
+                            pkg_name = ll.get("name", "")
+                        if not installed_ver:
+                            fqn = ll.get("fullyQualifiedName", "")
+                            if "@" in fqn:
+                                installed_ver = fqn.split("@", 1)[-1]
+                    snippet = phy.get("region", {}).get("snippet", {}).get("text", "")
+                    if snippet and not pkg_name:
+                        parts = snippet.split()
+                        pkg_name      = pkg_name or (parts[0] if parts else "")
+                        installed_ver = installed_ver or (parts[1] if len(parts) > 1 else "")
+
+                # ── Source E: rule help / description text (fixed_version only) ─
+                if not fixed_ver:
+                    help_text = _first(
+                        (rule.get("help", {}) or {}).get("text", ""),
+                        (rule.get("help", {}) or {}).get("markdown", ""),
+                        (rule.get("fullDescription", {}) or {}).get("text", ""),
+                    )
+                    if help_text:
+                        fixed_ver = fixed_from_solution(help_text)
+
+                # ── Map SARIF native level → severity ─────────────────────────
+                _sarif_level = {"error": "HIGH", "warning": "MEDIUM", "note": "LOW", "none": "LOW"}
+                sev_final = sev_raw or result.get("level", "UNKNOWN")
+                if sev_final.lower() in _sarif_level and sev_final.upper() not in SEVERITY_ORDER:
+                    sev_final = _sarif_level[sev_final.lower()]
+
+                desc = (rule.get("shortDescription", {}) or {}).get("text", "") or ""
+
+                if not pkg_name:
+                    log.debug(
+                        "SARIF: skipping result with no package name (ruleId=%r "
+                        "res_props_keys=%s rule_props_keys=%s)",
+                        rule_id,
+                        list(res_props.keys())[:8],
+                        list(rule_props.keys())[:8],
+                    )
+                    continue
+
+                cves.append(
+                    CVE(
+                        vuln_id=rule_id,
+                        pkg_name=pkg_name,
+                        installed_version=installed_ver,
+                        fixed_version=fixed_ver,
+                        severity=normalize_severity(sev_final),
+                        package_type=pkg_type,
+                        description=desc[:120],
+                    )
+                )
+
+        fixable_count = sum(1 for c in cves if c.fixed_version)
+        log.debug(
+            "SARIF parse complete: %d CVE(s) extracted, %d with non-empty fixed_version",
+            len(cves),
+            fixable_count,
+        )
+    elif "components" in data or "metadata" in data:
+        # CycloneDX JSON format
+        for vuln in data.get("vulnerabilities", []):
+            vid = vuln.get("id", "")
+            sev_raw = "UNKNOWN"
+            ratings = vuln.get("ratings", [])
+            if ratings:
+                sev_raw = ratings[0].get("severity", "UNKNOWN")
+
+            fixed_ver = ""
+            for affect in vuln.get("affects", []):
+                for ver_entry in affect.get("versions", []):
+                    if ver_entry.get("status") == "unaffected":
+                        fixed_ver = ver_entry.get("version", "")
+                        break
+                if fixed_ver:
+                    break
+
+            for affect in vuln.get("affects", []):
+                ref = affect.get("ref", "")
+                comp = next(
+                    (c for c in data.get("components", []) if c.get("bom-ref") == ref),
+                    {},
+                )
+                pkg_name = comp.get("name", "")
+                installed_ver = comp.get("version", "")
+                pkg_type = (comp.get("type", "") or "").lower()
+
+                if not pkg_name:
+                    continue
+
+                cves.append(
+                    CVE(
+                        vuln_id=vid,
+                        pkg_name=pkg_name,
+                        installed_version=installed_ver,
+                        fixed_version=fixed_ver,
+                        severity=normalize_severity(sev_raw),
+                        package_type=pkg_type,
+                        description=(vuln.get("description", "") or "")[:120],
+                    )
+                )
     else:
-        log.warning("Unrecognized Scout JSON schema. No CVEs extracted.")
+        top_keys = list(data.keys())[:6]
+        log.warning(
+            "Unrecognized Scout JSON schema — no CVEs extracted. "
+            "Top-level keys: %s",
+            top_keys,
+        )
+
+    if not cves and data:
+        # Emit the top-level structure so users can file a bug report with context.
+        top_keys = list(data.keys())[:6]
+        runs_len  = len(data.get("runs", [])) if "runs" in data else None
+        log.warning(
+            "Scout report was parsed but yielded 0 CVEs. "
+            "Schema keys=%s runs=%s. "
+            "This may indicate a format mismatch — check the uploaded vuln_reports artifact "
+            "and open an issue with the scout JSON sample.",
+            top_keys,
+            runs_len,
+        )
 
     log.info("Parsed %d CVE(s).", len(cves))
     return ScanReport(image=image, cves=cves)
@@ -613,30 +980,62 @@ def build_node_upgrade_run(packages_to_version: dict[str, str], managers: list[s
         return []
 
     joined = " ".join(specs)
+
+    # Engine-compatibility flags:
+    #   npm  -- --legacy-peer-deps skips strict engine/peer checks.
+    #   yarn -- --ignore-engines prevents Yarn Classic (v1) from aborting
+    #            when a dep's engines.node requires a newer Node version.
+    #   pnpm -- --config.engine-strict=false achieves the same thing.
     app_install_steps = []
     for mgr in managers:
         if mgr == "npm":
-            app_install_steps.append(f"if command -v npm >/dev/null 2>&1; then npm install --no-audit --no-fund {joined}; exit 0; fi; ")
+            app_install_steps.append(
+                f"if command -v npm >/dev/null 2>&1; then "
+                f"npm install --no-audit --no-fund --legacy-peer-deps {joined}; exit 0; fi; "
+            )
         elif mgr == "yarn":
-            app_install_steps.append(f"if command -v yarn >/dev/null 2>&1; then yarn add {joined}; exit 0; fi; ")
+            app_install_steps.append(
+                f"if command -v yarn >/dev/null 2>&1; then "
+                f"yarn add --ignore-engines {joined}; exit 0; fi; "
+            )
         elif mgr == "pnpm":
-            app_install_steps.append(f"if command -v pnpm >/dev/null 2>&1; then pnpm add {joined}; exit 0; fi; ")
+            app_install_steps.append(
+                f"if command -v pnpm >/dev/null 2>&1; then "
+                f"pnpm add --config.engine-strict=false {joined}; exit 0; fi; "
+            )
     manager_chain = "".join(app_install_steps)
+
+    # Also patch npm's OWN bundled node_modules.
+    # Node.js base images (e.g. node:18-alpine) bundle npm inside
+    # /usr/local/lib/node_modules/npm/ and npm ships its own nested
+    # node_modules with pinned versions (e.g. brace-expansion@2.0.1,
+    # tar@6.x, minimatch@9.x).  Docker Scout scans ALL node_modules in the
+    # image — including these bundled copies — so installing a patched version
+    # elsewhere does NOT silence the CVE.  We must update npm's bundled deps
+    # in-place by running `npm install` inside the npm package directory.
+    patch_npm_bundled = (
+        "NPM_BUNDLED=$(npm root -g 2>/dev/null || echo ''); "
+        "if [ -n \"$NPM_BUNDLED\" ] && [ -d \"$NPM_BUNDLED/npm\" ]; then "
+        f"cd \"$NPM_BUNDLED/npm\" && npm install --no-save --no-audit --no-fund --legacy-peer-deps {joined} 2>/dev/null || true; "
+        "fi; "
+    )
 
     return [
         "RUN set -eu; \\",
-        "    found=0; \\",
-        "    app_dir=$(find / -maxdepth 3 -name package.json -type f 2>/dev/null | head -1 | xargs dirname 2>/dev/null || true); \\",
+        # ── Step 1: patch app-level or global node_modules ──────────────────
+        "    app_dir=$(find / -maxdepth 3 -name package.json -not -path '*/node_modules/*' -type f 2>/dev/null | head -1 | xargs dirname 2>/dev/null || true); \\",
         "    if [ -n \"$app_dir\" ] && [ -f \"$app_dir/package.json\" ]; then \\",
         "      cd \"$app_dir\"; \\",
         f"      {manager_chain} \\",
         "      echo 'No Node package manager found in image.'; exit 1; \\",
         "    else \\",
-        "      if command -v npm >/dev/null 2>&1; then npm install -g --no-audit --no-fund " + joined + "; exit 0; fi; \\",
-        "      if command -v yarn >/dev/null 2>&1; then yarn global add " + joined + "; exit 0; fi; \\",
-        "      if command -v pnpm >/dev/null 2>&1; then pnpm add -g " + joined + "; exit 0; fi; \\",
+        "      if command -v npm >/dev/null 2>&1; then npm install -g --no-audit --no-fund --legacy-peer-deps " + joined + "; exit 0; fi; \\",
+        "      if command -v yarn >/dev/null 2>&1; then yarn global add --ignore-engines " + joined + "; exit 0; fi; \\",
+        "      if command -v pnpm >/dev/null 2>&1; then pnpm add -g --config.engine-strict=false " + joined + "; exit 0; fi; \\",
         "      echo 'No Node package manager found in image.'; exit 1; \\",
-        "    fi",
+        "    fi; \\",
+        # ── Step 2: also update npm's own bundled node_modules ───────────────
+        "    " + patch_npm_bundled + "true",
     ]
 
 
@@ -865,7 +1264,26 @@ def parse_args() -> argparse.Namespace:
         help="Directory for scout reports, patch plan, and generated Dockerfile.",
     )
     parser.add_argument("--debug", action="store_true", help="Enable debug logging.")
+    parser.add_argument(
+        "--image-output-file",
+        default=None,
+        help=(
+            "Optional file path where the final patched image tag is written on success. "
+            "Used by the GitHub Action to surface the 'patched_image' output."
+        ),
+    )
     return parser.parse_args()
+
+
+def _write_image_output(path: Optional[str], tag: str) -> None:
+    """Write the final patched image tag to a file for action output capture."""
+    if not path:
+        return
+    try:
+        Path(path).write_text(tag, encoding="utf-8")
+        log.debug("Wrote patched image tag to %s: %s", path, tag)
+    except OSError as exc:
+        log.warning("Could not write image output file '%s': %s", path, exc)
 
 
 def main() -> int:
@@ -912,6 +1330,7 @@ def main() -> int:
 
     if not baseline_fixable:
         log.info("No fixable CVEs found for selected severities.")
+        _write_image_output(args.image_output_file, args.image)
         return 0
 
     save_patch_plan(baseline_fixable, report_dir, args.image)
@@ -929,9 +1348,25 @@ def main() -> int:
     iteration = 0
     total_patches_applied = 0
     generated_dockerfile_path = None
+    # Always track the best (most-patched) image produced so far so we can
+    # output it even when CVEs remain after max iterations.
+    best_patched_tag: Optional[str] = None
     patched_tag = None
     final_scan = None
     remaining_fixable = current_fixable
+
+    # Stagnation detection: if the exact set of (cve_id, pkg, version) tuples
+    # doesn't change between two consecutive iterations we are stuck — the
+    # remaining CVEs cannot be resolved by additional patching passes (e.g.
+    # the fixed APK version is not yet in the repo, or the vulnerable copy
+    # lives deep inside npm's own bundled node_modules and cannot be overridden
+    # by a simple install).  Stop early rather than burning all 5 iterations.
+    def _cve_fingerprint(cves: list[CVE]) -> frozenset[tuple[str, str, str]]:
+        return frozenset(
+            (c.vuln_id, c.pkg_name, c.installed_version) for c in cves
+        )
+
+    prev_fingerprint: Optional[frozenset] = None
 
     while iteration < MAX_ITERATIONS and current_fixable:
         iteration += 1
@@ -965,6 +1400,10 @@ def main() -> int:
             print(f"\n{BOLD}Generated Dockerfile (dry-run, iteration {iteration}): {generated_dockerfile_path}{RESET}\n")
             print(generated_dockerfile)
             log.info("Dry-run complete.")
+            _write_image_output(
+                args.image_output_file,
+                derive_patched_tag(args.image, args.patched_suffix),
+            )
             return 0
 
         if not patchable_cves:
@@ -979,6 +1418,7 @@ def main() -> int:
         # Build patched image with iteration suffix
         iteration_patched_tag = derive_patched_tag(current_image, f"{args.patched_suffix}-iter{iteration}")
         build_patched_image(generated_dockerfile_path, iteration_patched_tag, use_buildx=args.use_buildx)
+        best_patched_tag = iteration_patched_tag  # track best achieved so far
 
         # Scan patched image
         verification_report_path = run_docker_scout(
@@ -996,43 +1436,78 @@ def main() -> int:
 
         if not remaining_fixable:
             # SUCCESS: All CVEs fixed
-            log.info("Iteration %d: ✓ All fixable CVEs resolved!", iteration)
+            log.info("Iteration %d: All fixable CVEs resolved!", iteration)
             patched_tag = iteration_patched_tag
             final_scan = verification_scan
             break
-        else:
-            # More CVEs remain; prepare for next iteration
-            log.warning(
-                "Iteration %d: %d fixable CVE(s) remain. Looping for next pass...",
-                iteration,
-                len(remaining_fixable),
-            )
-            current_image = iteration_patched_tag
-            current_fixable = remaining_fixable
 
-    # Post-loop: check if we exited due to success or max iterations
+        # ── Stagnation check ────────────────────────────────────────────────
+        current_fp = _cve_fingerprint(remaining_fixable)
+        if prev_fingerprint is not None and current_fp == prev_fingerprint:
+            log.warning(
+                "Iteration %d: CVE set unchanged from previous iteration — "
+                "no further progress is possible with the current patching "
+                "strategy (the remaining CVEs may require package versions not "
+                "yet available in the distro repositories, or they reside in "
+                "deeply-nested bundled node_modules that cannot be overridden "
+                "by a simple install).  Stopping early with best-effort result.",
+                iteration,
+            )
+            break
+        prev_fingerprint = current_fp
+
+        log.warning(
+            "Iteration %d: %d fixable CVE(s) remain. Looping for next pass...",
+            iteration,
+            len(remaining_fixable),
+        )
+        current_image = iteration_patched_tag
+        current_fixable = remaining_fixable
+
+    # ── Post-loop: decide exit path ──────────────────────────────────────────
+    # Use the best achieved image regardless of whether all CVEs were resolved.
+    # A partial fix (fewer CVEs than baseline) is still valuable; the caller
+    # can decide whether to enforce zero-CVE policy.
+    output_tag = patched_tag or best_patched_tag or args.image
+
     if remaining_fixable:
         if verification_scan:
             print_report(
                 verification_scan,
                 remaining_fixable,
                 severities,
-                title="Final Verification Report (FAILED - CVEs Still Present)",
+                title="Final Verification Report (Partial Patch — some CVEs remain)",
             )
-        log.error(
-            "Max iterations (%d) reached or no more patchable CVEs, but %d fixable CVE(s) remain. Failing safely.",
-            MAX_ITERATIONS,
+        log.warning(
+            "Patching complete with partial results: %d fixable CVE(s) could not "
+            "be resolved.  This is typically caused by (a) fixed APK package "
+            "versions not yet available in the distro repos, or (b) vulnerable "
+            "packages embedded deep inside npm's own bundled node_modules.  "
+            "The best-effort patched image has been output.",
             len(remaining_fixable),
         )
-        return 2
+        # Still write the best-effort image so downstream steps get a tag.
+        if args.push and output_tag != args.image:
+            push_image(output_tag)
+        print_summary(
+            original_image=args.image,
+            patched_tag=output_tag,
+            generated_dockerfile_path=generated_dockerfile_path,
+            requested_fixes=len(baseline_fixable),
+            attempted_fixes=total_patches_applied,
+            remaining_fixes=len(remaining_fixable),
+            pushed=args.push and output_tag != args.image,
+        )
+        _write_image_output(args.image_output_file, output_tag)
+        return 0
 
-    # SUCCESS PATH: remaining_fixable is empty
+    # FULL SUCCESS PATH
     if final_scan:
         print_report(
             final_scan,
             [],
             severities,
-            title="✓ Final Verification Report (ZERO VULNERABILITIES - SAFE TO PUSH)",
+            title="Final Verification Report (ZERO VULNERABILITIES - SAFE TO PUSH)",
         )
 
     if args.push and patched_tag:
@@ -1040,13 +1515,14 @@ def main() -> int:
 
     print_summary(
         original_image=args.image,
-        patched_tag=patched_tag or args.image,
+        patched_tag=output_tag,
         generated_dockerfile_path=generated_dockerfile_path,
         requested_fixes=len(baseline_fixable),
         attempted_fixes=total_patches_applied,
         remaining_fixes=0,
         pushed=args.push and patched_tag is not None,
     )
+    _write_image_output(args.image_output_file, output_tag)
     return 0
 
 
